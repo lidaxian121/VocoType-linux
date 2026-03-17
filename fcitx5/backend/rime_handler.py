@@ -322,25 +322,16 @@ class RimeHandler:
             if not is_release:
                 self._shift_l_pressed = True
                 self._shift_l_used = False
-                # 吞掉 Shift_L 的按下事件，避免浏览器/应用提前收到一个
-                # “真实的 Shift 修饰键按下”，导致下一键被当成大写处理。
-                return {"handled": True, "ascii_mode": self._ascii_mode}
+                return {"handled": False, "ascii_mode": self._ascii_mode}
 
-            was_pressed = self._shift_l_pressed
-            was_used = self._shift_l_used
-            should_toggle = was_pressed and not was_used
+            should_toggle = self._shift_l_pressed and not self._shift_l_used
             self._shift_l_pressed = False
             self._shift_l_used = False
             if should_toggle:
                 self._ascii_mode = not self._ascii_mode
                 self.reset()
                 logger.info("VoCoType ASCII 模式切换: %s", self._ascii_mode)
-                return {"handled": True, "ascii_mode": self._ascii_mode}
-            if was_pressed and was_used:
-                # Shift_L 一旦参与了组合键，release 事件必须还给前台应用，
-                # 否则 Chrome 这类客户端会把 Shift 继续视为按下状态。
-                return {"handled": False, "ascii_mode": self._ascii_mode}
-            return {"handled": was_pressed, "ascii_mode": self._ascii_mode}
+            return {"handled": False, "ascii_mode": self._ascii_mode}
 
         if self._shift_l_pressed and not is_release:
             self._shift_l_used = True
