@@ -110,6 +110,61 @@ TranscribeResult IPCClient::transcribeAudio(const std::string& audio_path) {
     return result;
 }
 
+namespace {
+
+StreamResult parseStreamResponse(const std::string& response_str) {
+    StreamResult result;
+    json response = json::parse(response_str);
+    result.success = response.value("success", false);
+    result.running = response.value("running", false);
+    result.text = response.value("text", "");
+    result.partial = response.value("partial", result.text);
+    if (!result.success) {
+        result.error = response.value("error", "Unknown error");
+    } else {
+        result.error = response.value("error", "");
+    }
+    return result;
+}
+
+} // namespace
+
+StreamResult IPCClient::streamStart() {
+    StreamResult result;
+    try {
+        json request = {{"type", "stream_start"}};
+        result = parseStreamResponse(sendRequest(request.dump()));
+    } catch (const std::exception& e) {
+        result.success = false;
+        result.error = e.what();
+    }
+    return result;
+}
+
+StreamResult IPCClient::streamPoll() {
+    StreamResult result;
+    try {
+        json request = {{"type", "stream_poll"}};
+        result = parseStreamResponse(sendRequest(request.dump()));
+    } catch (const std::exception& e) {
+        result.success = false;
+        result.error = e.what();
+    }
+    return result;
+}
+
+StreamResult IPCClient::streamStop() {
+    StreamResult result;
+    try {
+        json request = {{"type", "stream_stop"}};
+        result = parseStreamResponse(sendRequest(request.dump()));
+    } catch (const std::exception& e) {
+        result.success = false;
+        result.error = e.what();
+    }
+    return result;
+}
+
 RimeUIState IPCClient::processKey(int keyval, int mask) {
     RimeUIState state;
 

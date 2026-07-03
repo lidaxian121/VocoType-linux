@@ -41,6 +41,17 @@ struct TranscribeResult {
 };
 
 /**
+ * 实时语音流结果
+ */
+struct StreamResult {
+    bool success = false;
+    bool running = false;
+    std::string text;
+    std::string partial;
+    std::string error;
+};
+
+/**
  * IPC 客户端
  *
  * 通过 Unix Socket 与 Python Backend 通信
@@ -66,6 +77,21 @@ public:
      * @return 识别结果
      */
     TranscribeResult transcribeAudio(const std::string& audio_path);
+
+    /**
+     * 开始实时语音流。
+     */
+    StreamResult streamStart();
+
+    /**
+     * 获取实时语音流 partial 文本。
+     */
+    StreamResult streamPoll();
+
+    /**
+     * 停止实时语音流并返回最终文本。
+     */
+    StreamResult streamStop();
 
     /**
      * 处理 Rime 按键

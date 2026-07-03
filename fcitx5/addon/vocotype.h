@@ -16,9 +16,11 @@
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx-utils/key.h>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <sys/types.h>
+#include <thread>
 #include <vector>
 
 #include "ipc_client.h"
@@ -71,6 +73,16 @@ private:
     void stopRecording(fcitx::InputContext* ic, bool transcribe);
 
     /**
+     * 停止实时流式录音。
+     */
+    void stopStreamingRecording(fcitx::InputContext* ic, bool transcribe);
+
+    /**
+     * 后台轮询实时识别 partial 文本。
+     */
+    void startStreamPolling(fcitx::TrackableObjectReference<fcitx::InputContext> ic_ref);
+
+    /**
      * 检查是否是 PTT 语音触发键
      */
     bool isPTTKey(const fcitx::Key& key, bool is_release) const;
@@ -112,10 +124,13 @@ private:
 
     // 录音状态
     bool is_recording_ = false;
+    bool is_streaming_recording_ = false;
     bool ascii_mode_ = false;
     pid_t recorder_pid_ = -1;
     int recorder_stdin_fd_ = -1;
     FILE* recorder_stdout_ = nullptr;
+    std::atomic_bool stream_poll_stop_{false};
+    std::thread stream_poll_thread_;
 
     // Python 脚本路径（安装时配置）
     std::string python_venv_path_;

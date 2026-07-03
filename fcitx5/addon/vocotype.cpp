@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
+#include <algorithm>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -60,6 +61,14 @@ std::string stopRecorderProcess(pid_t pid, int stdin_fd, FILE* stdout_file) {
     return audio_path;
 }
 
+bool isUnsupportedStreamError(const vocotype::StreamResult& result) {
+    if (result.success) {
+        return false;
+    }
+    return result.error.find("不支持 streaming") != std::string::npos ||
+           result.error.find("unsupported") != std::string::npos;
+}
+
 } // namespace
 
 namespace vocotype {
@@ -93,6 +102,15 @@ VoCoTypeAddon::VoCoTypeAddon(fcitx::Instance* instance)
 }
 
 VoCoTypeAddon::~VoCoTypeAddon() {
+    if (is_streaming_recording_) {
+        stream_poll_stop_ = true;
+        if (stream_poll_thread_.joinable()) {
+            stream_poll_thread_.join();
+        }
+        ipc_client_->streamStop();
+        is_streaming_recording_ = false;
+        is_recording_ = false;
+    }
     if (recorder_pid_ > 0 || recorder_stdout_ || recorder_stdin_fd_ >= 0) {
         std::string audio_path =
             stopRecorderProcess(recorder_pid_, recorder_stdin_fd_, recorder_stdout_);
@@ -250,6 +268,28 @@ void VoCoTypeAddon::startRecording(fcitx::InputContext* ic) {
         return;
     }
 
+    StreamResult stream_result = ipc_client_->streamStart();
+    if (stream_result.success) {
+        is_recording_ = true;
+        is_streaming_recording_ = true;
+        stream_poll_stop_ = false;
+
+        auto& inputPanel = ic->inputPanel();
+        fcitx::Text preedit;
+        preedit.append("🎤 Qwen stream...");
+        inputPanel.setClientPreedit(preedit);
+        ic->updatePreedit();
+        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+
+        startStreamPolling(ic->watch());
+        FCITX_INFO() << "Qwen streaming recording started";
+        return;
+    }
+    if (!isUnsupportedStreamError(stream_result)) {
+        showError(ic, stream_result.error.empty() ? "启动实时识别失败" : stream_result.error);
+        return;
+    }
+
     int stdin_pipe[2];
     int stdout_pipe[2];
     if (pipe(stdin_pipe) != 0) {
@@ -327,6 +367,11 @@ void VoCoTypeAddon::stopRecording(fcitx::InputContext* ic, bool transcribe) {
         return;
     }
 
+    if (is_streaming_recording_) {
+        stopStreamingRecording(ic, transcribe);
+        return;
+    }
+
     is_recording_ = false;
 
     if (ic) {
@@ -391,6 +436,90 @@ void VoCoTypeAddon::stopRecording(fcitx::InputContext* ic, bool transcribe) {
     }).detach();
 
     FCITX_INFO() << "Recording stopped";
+}
+
+void VoCoTypeAddon::stopStreamingRecording(fcitx::InputContext* ic, bool transcribe) {
+    is_recording_ = false;
+    is_streaming_recording_ = false;
+    stream_poll_stop_ = true;
+    if (stream_poll_thread_.joinable()) {
+        stream_poll_thread_.join();
+    }
+
+    if (ic) {
+        if (transcribe) {
+            auto& inputPanel = ic->inputPanel();
+            fcitx::Text preedit;
+            preedit.append("⏳ stream finishing...");
+            inputPanel.setClientPreedit(preedit);
+            ic->updatePreedit();
+            ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+        } else {
+            clearUI(ic);
+        }
+    }
+
+    auto ic_ref =
+        ic ? ic->watch() : fcitx::TrackableObjectReference<fcitx::InputContext>();
+
+    std::thread([this, transcribe, ic_ref]() {
+        StreamResult result = ipc_client_->streamStop();
+        if (!transcribe) {
+            return;
+        }
+
+        main_thread_dispatcher_.schedule([this, ic_ref, result]() {
+            auto* ic_ptr = ic_ref.get();
+            if (!ic_ptr) {
+                return;
+            }
+            std::string text = !result.text.empty() ? result.text : result.partial;
+            if (result.success && !text.empty()) {
+                commitText(ic_ptr, text);
+            } else if (!result.success) {
+                showError(ic_ptr,
+                          result.error.empty() ? "实时转录失败" : result.error);
+            } else {
+                clearUI(ic_ptr);
+            }
+        });
+    }).detach();
+
+    FCITX_INFO() << "Qwen streaming recording stopped";
+}
+
+void VoCoTypeAddon::startStreamPolling(
+    fcitx::TrackableObjectReference<fcitx::InputContext> ic_ref) {
+    if (stream_poll_thread_.joinable()) {
+        stream_poll_stop_ = true;
+        stream_poll_thread_.join();
+    }
+    stream_poll_stop_ = false;
+    stream_poll_thread_ = std::thread([this, ic_ref]() {
+        std::string last_partial;
+        while (!stream_poll_stop_) {
+            StreamResult result = ipc_client_->streamPoll();
+            if (result.success) {
+                std::string partial = !result.partial.empty() ? result.partial : result.text;
+                if (!partial.empty() && partial != last_partial) {
+                    last_partial = partial;
+                    main_thread_dispatcher_.schedule([this, ic_ref, partial]() {
+                        auto* ic_ptr = ic_ref.get();
+                        if (!ic_ptr || !is_streaming_recording_) {
+                            return;
+                        }
+                        auto& inputPanel = ic_ptr->inputPanel();
+                        fcitx::Text preedit;
+                        preedit.append(partial);
+                        inputPanel.setClientPreedit(preedit);
+                        ic_ptr->updatePreedit();
+                        ic_ptr->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+                    });
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+    });
 }
 
 bool VoCoTypeAddon::isPTTKey(const fcitx::Key& key, bool is_release) const {

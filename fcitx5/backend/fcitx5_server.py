@@ -25,6 +25,7 @@ from app.compare_asr_server import CompareAsrServer
 from app.funasr_server import FunASRServer
 from app.nano_gguf_server import NanoGgufServer
 from app.qwen_asr_server import QwenAsrServer
+from app.qwen_stream_server import QwenStreamServer
 from app.logging_config import setup_logging
 from backend.rime_handler import RimeHandler
 
@@ -48,6 +49,9 @@ def create_asr_server():
     if backend in ("qwen", "qwen_asr", "qwen3_asr"):
         logger.info("ASR 后端: Qwen3-ASR C")
         return QwenAsrServer()
+    if backend in ("qwen_stream", "stream", "qwen3_stream"):
+        logger.info("ASR 后端: Qwen3-ASR live stream")
+        return QwenStreamServer()
     if backend in ("compare", "compare_asr", "all"):
         logger.info("ASR 后端: compare current + Nano + Qwen")
         return CompareAsrServer()
@@ -195,7 +199,11 @@ class Fcitx5Backend:
            {"type": "reset"}
            -> {"success": true}
 
-        4. ping: 健康检查
+        4. stream_start / stream_poll / stream_stop: 实时语音流控制
+           {"type": "stream_start"}
+           -> {"success": true}
+
+        5. ping: 健康检查
            {"type": "ping"}
            -> {"pong": true}
         """
@@ -233,6 +241,39 @@ class Fcitx5Backend:
                     with self._asr_lock:
                         result = self.asr_server.transcribe_audio(audio_path)
                     response = result
+
+            elif req_type == 'stream_start':
+                if hasattr(self.asr_server, 'stream_start'):
+                    with self._asr_lock:
+                        response = self.asr_server.stream_start(request.get('audio_path'))
+                else:
+                    response = {
+                        "success": False,
+                        "error": "当前 ASR 后端不支持 streaming",
+                        "type": "unsupported",
+                    }
+
+            elif req_type == 'stream_poll':
+                if hasattr(self.asr_server, 'stream_poll'):
+                    with self._asr_lock:
+                        response = self.asr_server.stream_poll()
+                else:
+                    response = {
+                        "success": False,
+                        "error": "当前 ASR 后端不支持 streaming",
+                        "type": "unsupported",
+                    }
+
+            elif req_type == 'stream_stop':
+                if hasattr(self.asr_server, 'stream_stop'):
+                    with self._asr_lock:
+                        response = self.asr_server.stream_stop()
+                else:
+                    response = {
+                        "success": False,
+                        "error": "当前 ASR 后端不支持 streaming",
+                        "type": "unsupported",
+                    }
 
             elif req_type == 'key_event':
                 # Rime 按键处理

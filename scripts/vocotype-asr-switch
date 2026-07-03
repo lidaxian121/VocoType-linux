@@ -8,7 +8,7 @@ DEFAULT_PROMPT="The audio is usually daily Chinese speech from a programmer, oft
 
 usage() {
   cat <<'EOF'
-Usage: vocotype-asr-switch [toggle|status|nano|qwen|current|compare|restart|prompt-on|prompt-off|prompt-status]
+Usage: vocotype-asr-switch [toggle|status|nano|qwen|qwen-stream|current|compare|restart|prompt-on|prompt-off|prompt-status]
 
 Commands:
   toggle   Cycle Nano GGUF -> Qwen3-ASR C -> current ONNX -> Nano GGUF,
@@ -16,6 +16,8 @@ Commands:
   status   Show configured backend, service state, and persistent ASR process state.
   nano     Use Nano GGUF persistent backend, then restart VoCoType.
   qwen     Use Qwen3-ASR C persistent backend, then restart VoCoType.
+  qwen-stream
+           Use experimental live Qwen streaming backend, then restart VoCoType.
   current  Use the original current ONNX backend, then restart VoCoType.
   compare  Use current, Nano, and Qwen together. This is for ASR comparison only.
   restart  Restart VoCoType without changing the backend.
@@ -56,6 +58,9 @@ canonical_backend() {
       ;;
     qwen|qwen_asr|qwen3_asr)
       printf 'qwen_asr\n'
+      ;;
+    qwen-stream|qwen_stream|stream|qwen3_stream)
+      printf 'qwen_stream\n'
       ;;
     current|onnx|funasr)
       printf 'current\n'
@@ -130,6 +135,9 @@ wait_ready() {
         qwen_asr)
           pgrep -af '[q]wen_asr .*--stdio' >/dev/null && return 0
           ;;
+        qwen_stream)
+          return 0
+          ;;
         current)
           if ! pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null \
              && ! pgrep -af '[q]wen_asr .*--stdio' >/dev/null; then
@@ -192,6 +200,9 @@ show_status() {
   if [[ "$(canonical_backend "${backend}")" == "compare" ]]; then
     printf 'Compare mode: current + nano + qwen\n'
   fi
+  if [[ "$(canonical_backend "${backend}")" == "qwen_stream" ]]; then
+    printf 'Qwen stream mode: recording is captured by the backend and streamed to qwen_asr --stream --stdin\n'
+  fi
 }
 
 set_backend() {
@@ -240,6 +251,9 @@ case "${cmd}" in
     ;;
   qwen|qwen_asr|qwen3_asr)
     set_backend "qwen_asr"
+    ;;
+  qwen-stream|qwen_stream|stream|qwen3_stream)
+    set_backend "qwen_stream"
     ;;
   compare|compare_asr|all)
     set_backend "compare"

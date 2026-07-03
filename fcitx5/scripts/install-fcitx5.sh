@@ -528,7 +528,7 @@ PYTHON="$INSTALL_DIR/.venv/bin/python"
 SERVER_SCRIPT="$INSTALL_DIR/backend/fcitx5_server.py"
 
 # 检查是否已在运行
-if pgrep -f "fcitx5_server.py" > /dev/null; then
+if pgrep -f "[f]citx5_server.py" > /dev/null; then
     echo "VoCoType Fcitx5 Backend 已在运行"
     exit 0
 fi
