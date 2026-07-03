@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Experimental live Qwen3-ASR streaming backend."""
+"""Persistent live Qwen3-ASR streaming backend."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import queue
@@ -12,6 +13,7 @@ import subprocess
 import threading
 import time
 import traceback
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -50,16 +52,21 @@ class QwenStreamServer:
 
         self.initialized = False
         self._lock = threading.RLock()
-        self._process: subprocess.Popen[str] | None = None
+        self._stdin_lock = threading.Lock()
+        self._process: subprocess.Popen | None = None
         self._stderr_file = None
         self._stream: sd.InputStream | None = None
         self._audio_queue: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=200)
         self._writer_thread: threading.Thread | None = None
         self._stdout_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._final_event = threading.Event()
         self._partial_text = ""
+        self._final_text = ""
         self._started_at = 0.0
         self._last_error = ""
+        self._session_active = False
+        self._file_streaming = False
         self._sample_rate = SAMPLE_RATE
         self._device: int | str | None = None
 
@@ -77,8 +84,17 @@ class QwenStreamServer:
                 "error": f"VOCOTYPE_QWEN_ASR_QUANT 只能是 none 或 int8，当前是: {self.quant}",
                 "type": "init_error",
             }
-        self.initialized = True
-        return {"success": True, "message": "Qwen stream 已初始化"}
+
+        try:
+            with self._lock:
+                self._ensure_process_locked()
+            self.initialized = True
+            return {"success": True, "message": "Qwen stream 已初始化"}
+        except Exception as exc:  # noqa: BLE001
+            logger.error("初始化 Qwen stream 失败: %s", exc)
+            logger.debug(traceback.format_exc())
+            self._last_error = str(exc)
+            return {"success": False, "error": str(exc), "type": "init_error"}
 
     def transcribe_audio(self, audio_path: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
@@ -94,58 +110,38 @@ class QwenStreamServer:
                 return init_result
 
         with self._lock:
-            if self._process and self._process.poll() is None:
+            if self._session_active:
                 return {"success": True, "message": "Qwen stream 已在录音"}
             self._reset_session_state()
 
             try:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                self._stderr_file = open(self.log_path, "w", encoding="utf-8")
-                command = [
-                    str(self.binary),
-                    "-d",
-                    str(self.model_dir),
-                    "--stdin",
-                    "--stream",
-                    "--quant",
-                    self.quant,
-                ]
-                if self.prompt:
-                    command.extend(["--prompt", self.prompt])
-                if self.language:
-                    command.extend(["--language", self.language])
-
-                logger.info("启动 Qwen stream 进程: %s", " ".join(command))
-                self._process = subprocess.Popen(
-                    command,
-                    cwd=str(self.binary.parent),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=self._stderr_file,
-                    text=False,
-                    bufsize=0,
-                )
-
-                self._start_stdout_reader()
+                self._ensure_process_locked()
+                self._write_command("START")
+                self._session_active = True
+                self._started_at = time.time()
                 if audio_path:
+                    self._file_streaming = True
                     self._start_file_stream(Path(audio_path))
                 else:
+                    self._file_streaming = False
                     self._start_audio_stream()
-                self._started_at = time.time()
                 return {"success": True, "message": "Qwen stream started"}
             except Exception as exc:  # noqa: BLE001
-                logger.error("启动 Qwen stream 失败: %s", exc)
+                logger.error("启动 Qwen stream 录音失败: %s", exc)
                 logger.debug(traceback.format_exc())
                 self._last_error = str(exc)
-                self.cleanup()
+                self._session_active = False
+                self._stop_audio_stream()
+                self._join_writer()
                 return {"success": False, "error": str(exc), "type": "stream_start_error"}
 
     def stream_poll(self) -> dict[str, Any]:
         with self._lock:
-            running = bool(self._process and self._process.poll() is None and not self._stop_event.is_set())
+            process_alive = bool(self._process and self._process.poll() is None)
+            running = bool(process_alive and self._session_active and not self._final_event.is_set())
             partial = self._partial_text.strip()
             return {
-                "success": True,
+                "success": process_alive,
                 "running": running,
                 "partial": partial,
                 "text": partial,
@@ -155,35 +151,44 @@ class QwenStreamServer:
 
     def stream_stop(self) -> dict[str, Any]:
         with self._lock:
-            process = self._process
-            if not process:
-                return {"success": True, "text": self._partial_text, "partial": self._partial_text}
-            self._stop_event.set()
+            if not self._session_active:
+                text = (self._final_text or self._partial_text).strip()
+                return {"success": True, "text": text, "partial": text, "model_type": "qwen_stream"}
+            file_streaming = self._file_streaming
+            if not file_streaming:
+                self._stop_event.set()
+            final_event = self._final_event
 
-        self._stop_audio_stream()
-        self._join_writer_and_close_stdin()
+        if not file_streaming:
+            self._stop_audio_stream()
+        self._join_writer()
+        self._stop_event.set()
 
-        if process.poll() is None:
-            try:
-                process.wait(timeout=float(os.environ.get("VOCOTYPE_QWEN_STREAM_STOP_TIMEOUT", "90")))
-            except subprocess.TimeoutExpired:
-                logger.warning("Qwen stream 停止超时，强制结束")
-                process.kill()
-                self._last_error = "Qwen stream stop timeout"
+        try:
+            self._write_command("END")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("发送 Qwen stream END 失败: %s", exc)
+            self._last_error = str(exc)
+            with self._lock:
+                self._session_active = False
 
-        if self._stdout_thread:
-            self._stdout_thread.join(timeout=2)
+        timeout = float(os.environ.get("VOCOTYPE_QWEN_STREAM_STOP_TIMEOUT", "90"))
+        if not final_event.wait(timeout=timeout):
+            logger.warning("Qwen stream 等待 final 超时")
+            self._last_error = "Qwen stream final timeout"
 
-        text = self._partial_text.strip()
         elapsed_ms = (time.time() - self._started_at) * 1000.0 if self._started_at else 0.0
-        self._close_session_files()
         with self._lock:
-            self._process = None
+            self._session_active = False
+            self._file_streaming = False
+            text = (self._final_text or self._partial_text).strip()
+            error = self._last_error
+
         return {
-            "success": not self._last_error,
+            "success": not error,
             "text": text,
             "partial": text,
-            "error": self._last_error,
+            "error": error,
             "elapsed_ms": elapsed_ms,
             "model_type": "qwen_stream",
         }
@@ -192,27 +197,71 @@ class QwenStreamServer:
         logger.info("清理 Qwen stream")
         self._stop_event.set()
         self._stop_audio_stream()
-        self._join_writer_and_close_stdin()
+        self._join_writer()
         proc = self._process
-        self._process = None
         if proc and proc.poll() is None:
             try:
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=3)
+                if self._session_active:
+                    self._write_command_to_proc(proc, "END")
+                self._write_command_to_proc(proc, "QUIT")
+                proc.wait(timeout=5)
             except Exception:
-                proc.kill()
+                try:
+                    proc.send_signal(signal.SIGTERM)
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+        self._process = None
         if self._stdout_thread:
             self._stdout_thread.join(timeout=1)
-        self._close_session_files()
+            self._stdout_thread = None
+        self._close_process_files()
+
+    def _ensure_process_locked(self) -> None:
+        if self._process and self._process.poll() is None:
+            return
+
+        self._close_process_files()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._stderr_file = open(self.log_path, "w", encoding="utf-8")
+        command = [
+            str(self.binary),
+            "-d",
+            str(self.model_dir),
+            "--stream-stdio",
+            "--quant",
+            self.quant,
+        ]
+        if self.prompt:
+            command.extend(["--prompt", self.prompt])
+        if self.language:
+            command.extend(["--language", self.language])
+
+        logger.info("启动常驻 Qwen stream 进程: %s", " ".join(command))
+        self._process = subprocess.Popen(
+            command,
+            cwd=str(self.binary.parent),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_file,
+            text=False,
+            bufsize=0,
+        )
+        self._start_stdout_reader()
+        time.sleep(0.1)
+        if self._process.poll() is not None:
+            raise RuntimeError(f"Qwen stream 进程启动后退出，退出码: {self._process.returncode}")
 
     def _reset_session_state(self) -> None:
         self._stop_event.clear()
+        self._final_event = threading.Event()
         self._audio_queue = queue.Queue(maxsize=200)
         self._partial_text = ""
+        self._final_text = ""
         self._last_error = ""
         self._started_at = 0.0
         self._writer_thread = None
-        self._stdout_thread = None
+        self._file_streaming = False
 
     def _start_audio_stream(self) -> None:
         device, configured_sr = load_audio_config()
@@ -266,9 +315,6 @@ class QwenStreamServer:
         self._stdout_thread.start()
 
     def _audio_writer_loop(self) -> None:
-        proc = self._process
-        if not proc or proc.stdin is None:
-            return
         try:
             while not self._stop_event.is_set():
                 try:
@@ -280,61 +326,112 @@ class QwenStreamServer:
                 audio = frame.reshape(-1)
                 if self._sample_rate != SAMPLE_RATE:
                     audio = resample_audio(audio, self._sample_rate, SAMPLE_RATE)
-                proc.stdin.write(audio.astype(np.int16, copy=False).tobytes())
-                proc.stdin.flush()
+                self._send_chunk(audio.astype(np.int16, copy=False).tobytes())
         except BrokenPipeError:
-            pass
+            self._last_error = "Qwen stream pipe closed"
         except Exception as exc:  # noqa: BLE001
             logger.error("Qwen stream 写入音频失败: %s", exc)
             logger.debug(traceback.format_exc())
             self._last_error = str(exc)
 
     def _file_writer_loop(self, audio_path: Path) -> None:
-        proc = self._process
-        if not proc or proc.stdin is None:
-            return
         sleep_s = float(os.environ.get("VOCOTYPE_QWEN_STREAM_FILE_CHUNK_SLEEP", "0"))
         chunk_size = int(os.environ.get("VOCOTYPE_QWEN_STREAM_FILE_CHUNK_BYTES", "64000"))
         try:
-            with open(audio_path, "rb") as audio_file:
-                while not self._stop_event.is_set():
-                    chunk = audio_file.read(chunk_size)
-                    if not chunk:
-                        break
-                    proc.stdin.write(chunk)
-                    proc.stdin.flush()
-                    if sleep_s > 0:
-                        time.sleep(sleep_s)
+            audio = self._load_file_as_s16le(audio_path)
+            for offset in range(0, len(audio), chunk_size):
+                if self._stop_event.is_set():
+                    break
+                self._send_chunk(audio[offset : offset + chunk_size])
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
         except BrokenPipeError:
-            pass
+            self._last_error = "Qwen stream pipe closed"
         except Exception as exc:  # noqa: BLE001
             logger.error("Qwen stream 写入测试音频失败: %s", exc)
             logger.debug(traceback.format_exc())
             self._last_error = str(exc)
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
 
     def _stdout_reader_loop(self) -> None:
         proc = self._process
         if not proc or proc.stdout is None:
             return
         try:
-            while True:
-                chunk = proc.stdout.read(64)
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", errors="ignore")
-                if not text:
+            for raw_line in proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
                     continue
-                with self._lock:
-                    self._partial_text += text
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Qwen stream 非 JSON 输出: %s", line)
+                    continue
+                self._handle_stdout_message(message)
         except Exception as exc:  # noqa: BLE001
             logger.error("Qwen stream 读取输出失败: %s", exc)
             logger.debug(traceback.format_exc())
             self._last_error = str(exc)
+
+    def _handle_stdout_message(self, message: dict[str, Any]) -> None:
+        msg_type = message.get("type")
+        with self._lock:
+            if msg_type == "partial":
+                self._partial_text += str(message.get("text", ""))
+            elif msg_type == "final":
+                if message.get("success", False):
+                    self._final_text = str(message.get("text", ""))
+                else:
+                    self._last_error = str(message.get("error", "Qwen stream failed"))
+                self._final_event.set()
+            elif msg_type == "error":
+                self._last_error = str(message.get("error", "Qwen stream error"))
+            elif msg_type == "started":
+                return
+            else:
+                logger.debug("Qwen stream 未处理消息: %s", message)
+
+    def _write_command(self, command: str) -> None:
+        proc = self._process
+        if not proc or proc.stdin is None or proc.poll() is not None:
+            raise BrokenPipeError("Qwen stream process is not running")
+        self._write_command_to_proc(proc, command)
+
+    def _write_command_to_proc(self, proc: subprocess.Popen, command: str) -> None:
+        if proc.stdin is None or proc.poll() is not None:
+            raise BrokenPipeError("Qwen stream process is not running")
+        with self._stdin_lock:
+            proc.stdin.write((command + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+    def _send_chunk(self, audio: bytes) -> None:
+        if not audio:
+            return
+        proc = self._process
+        if not proc or proc.stdin is None or proc.poll() is not None:
+            raise BrokenPipeError("Qwen stream process is not running")
+        with self._stdin_lock:
+            proc.stdin.write(f"CHUNK {len(audio)}\n".encode("utf-8"))
+            proc.stdin.write(audio)
+            proc.stdin.flush()
+
+    def _load_file_as_s16le(self, audio_path: Path) -> bytes:
+        try:
+            with wave.open(str(audio_path), "rb") as wav:
+                channels = wav.getnchannels()
+                sample_width = wav.getsampwidth()
+                sample_rate = wav.getframerate()
+                frames = wav.readframes(wav.getnframes())
+        except wave.Error:
+            return audio_path.read_bytes()
+
+        if sample_width != 2:
+            raise ValueError(f"只支持 16-bit PCM WAV 测试音频，当前 sample_width={sample_width}")
+        audio = np.frombuffer(frames, dtype="<i2")
+        if channels > 1:
+            audio = audio.reshape(-1, channels).astype(np.float32).mean(axis=1).astype(np.int16)
+        if sample_rate != SAMPLE_RATE:
+            audio = resample_audio(audio, sample_rate, SAMPLE_RATE)
+        return audio.astype(np.int16, copy=False).tobytes()
 
     def _stop_audio_stream(self) -> None:
         stream = self._stream
@@ -346,7 +443,7 @@ class QwenStreamServer:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("关闭 Qwen stream 音频流失败: %s", exc)
 
-    def _join_writer_and_close_stdin(self) -> None:
+    def _join_writer(self) -> None:
         try:
             self._audio_queue.put_nowait(None)
         except queue.Full:
@@ -354,14 +451,8 @@ class QwenStreamServer:
         if self._writer_thread:
             self._writer_thread.join(timeout=3)
             self._writer_thread = None
-        proc = self._process
-        if proc and proc.stdin:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
 
-    def _close_session_files(self) -> None:
+    def _close_process_files(self) -> None:
         if self._stderr_file:
             try:
                 self._stderr_file.close()

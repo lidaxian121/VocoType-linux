@@ -136,11 +136,12 @@ wait_ready() {
           pgrep -af '[q]wen_asr .*--stdio' >/dev/null && return 0
           ;;
         qwen_stream)
-          return 0
+          pgrep -af '[q]wen_asr .*--stream-stdio' >/dev/null && return 0
           ;;
         current)
           if ! pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null \
-             && ! pgrep -af '[q]wen_asr .*--stdio' >/dev/null; then
+             && ! pgrep -af '[q]wen_asr .*--stdio' >/dev/null \
+             && ! pgrep -af '[q]wen_asr .*--stream-stdio' >/dev/null; then
             return 0
           fi
           ;;
@@ -197,11 +198,18 @@ show_status() {
     printf 'Qwen process: not running\n'
   fi
 
+  if pgrep -af '[q]wen_asr .*--stream-stdio' >/dev/null; then
+    printf 'Qwen stream process: running\n'
+    pgrep -af '[q]wen_asr .*--stream-stdio'
+  else
+    printf 'Qwen stream process: not running\n'
+  fi
+
   if [[ "$(canonical_backend "${backend}")" == "compare" ]]; then
     printf 'Compare mode: current + nano + qwen\n'
   fi
   if [[ "$(canonical_backend "${backend}")" == "qwen_stream" ]]; then
-    printf 'Qwen stream mode: recording is captured by the backend and streamed to qwen_asr --stream --stdin\n'
+    printf 'Qwen stream mode: qwen_asr stays resident with --stream-stdio\n'
   fi
 }
 
