@@ -8,13 +8,14 @@ DEFAULT_PROMPT="The audio is usually daily Chinese speech from a programmer, oft
 
 usage() {
   cat <<'EOF'
-Usage: vocotype-asr-switch [toggle|status|nano|current|restart|prompt-on|prompt-off|prompt-status]
+Usage: vocotype-asr-switch [toggle|status|nano|qwen|current|restart|prompt-on|prompt-off|prompt-status]
 
 Commands:
-  toggle   Switch between Nano GGUF and current ONNX, then restart VoCoType.
-           This is the default when no command is given.
-  status   Show configured backend, service state, and Nano process state.
+  toggle   Cycle Nano GGUF -> Qwen3-ASR C -> current ONNX -> Nano GGUF,
+           then restart VoCoType. This is the default when no command is given.
+  status   Show configured backend, service state, and persistent ASR process state.
   nano     Use Nano GGUF persistent backend, then restart VoCoType.
+  qwen     Use Qwen3-ASR C persistent backend, then restart VoCoType.
   current  Use the original current ONNX backend, then restart VoCoType.
   restart  Restart VoCoType without changing the backend.
   prompt-on [text]
@@ -26,40 +27,78 @@ Commands:
 EOF
 }
 
-configured_backend() {
+configured_env() {
+  local key="$1"
   if [[ -f "${DROPIN_FILE}" ]]; then
-    sed -n 's/^Environment=VOCOTYPE_ASR_BACKEND=\(.*\)$/\1/p' "${DROPIN_FILE}" | tail -n1
-    return
+    sed -n \
+      -e "s/^Environment=\"${key}=\(.*\)\"$/\1/p" \
+      -e "s/^Environment=${key}=\(.*\)$/\1/p" \
+      "${DROPIN_FILE}" | tail -n1
   fi
+}
 
-  # The patched fcitx5 backend defaults to Nano GGUF when no override exists.
-  printf 'nano_gguf\n'
+configured_backend() {
+  local backend
+  backend="$(configured_env VOCOTYPE_ASR_BACKEND)"
+  if [[ -n "${backend}" ]]; then
+    printf '%s\n' "${backend}"
+  else
+    # The patched fcitx5 backend defaults to Nano GGUF when no override exists.
+    printf 'nano_gguf\n'
+  fi
+}
+
+canonical_backend() {
+  case "$1" in
+    nano|nano_gguf|funasr_nano)
+      printf 'nano_gguf\n'
+      ;;
+    qwen|qwen_asr|qwen3_asr)
+      printf 'qwen_asr\n'
+      ;;
+    current|onnx|funasr)
+      printf 'current\n'
+      ;;
+    *)
+      printf '%s\n' "$1"
+      ;;
+  esac
 }
 
 configured_prompt() {
-  if [[ -f "${DROPIN_FILE}" ]]; then
-    sed -n \
-      -e 's/^Environment="VOCOTYPE_NANO_GGUF_PROMPT=\(.*\)"$/\1/p' \
-      -e 's/^Environment=VOCOTYPE_NANO_GGUF_PROMPT=\(.*\)$/\1/p' \
-      "${DROPIN_FILE}" | tail -n1
+  configured_env VOCOTYPE_NANO_GGUF_PROMPT
+}
+
+write_env_line() {
+  local key="$1"
+  local value="$2"
+  local escaped
+  if [[ -n "${value}" ]]; then
+    escaped="${value//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    printf 'Environment="%s=%s"\n' "${key}" "${escaped}"
   fi
 }
 
 write_config() {
   local backend="$1"
   local prompt="${2:-}"
-  local escaped_prompt
+  local qwen_prompt
+  local qwen_quant
+  local qwen_skip_silence
+  qwen_prompt="$(configured_env VOCOTYPE_QWEN_ASR_PROMPT)"
+  qwen_quant="$(configured_env VOCOTYPE_QWEN_ASR_QUANT)"
+  qwen_skip_silence="$(configured_env VOCOTYPE_QWEN_ASR_SKIP_SILENCE)"
   mkdir -p "${DROPIN_DIR}"
   {
     cat <<EOF
 [Service]
 Environment=VOCOTYPE_ASR_BACKEND=${backend}
 EOF
-    if [[ -n "${prompt}" ]]; then
-      escaped_prompt="${prompt//\\/\\\\}"
-      escaped_prompt="${escaped_prompt//\"/\\\"}"
-      printf 'Environment="VOCOTYPE_NANO_GGUF_PROMPT=%s"\n' "${escaped_prompt}"
-    fi
+    write_env_line VOCOTYPE_NANO_GGUF_PROMPT "${prompt}"
+    write_env_line VOCOTYPE_QWEN_ASR_PROMPT "${qwen_prompt}"
+    write_env_line VOCOTYPE_QWEN_ASR_QUANT "${qwen_quant}"
+    write_env_line VOCOTYPE_QWEN_ASR_SKIP_SILENCE "${qwen_skip_silence}"
   } > "${DROPIN_FILE}"
 }
 
@@ -76,14 +115,24 @@ restart_service() {
 wait_ready() {
   local backend="$1"
   local deadline=$((SECONDS + 30))
+  backend="$(canonical_backend "${backend}")"
 
   while (( SECONDS < deadline )); do
     if [[ "$(systemctl --user show -p ActiveState --value "${SERVICE}")" == "active" ]]; then
-      if [[ "${backend}" == "nano_gguf" ]]; then
-        pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null && return 0
-      else
-        pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null || return 0
-      fi
+      case "${backend}" in
+        nano_gguf)
+          pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null && return 0
+          ;;
+        qwen_asr)
+          pgrep -af '[q]wen_asr .*--stdio' >/dev/null && return 0
+          ;;
+        current)
+          if ! pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null \
+             && ! pgrep -af '[q]wen_asr .*--stdio' >/dev/null; then
+            return 0
+          fi
+          ;;
+      esac
     fi
     sleep 0.1
   done
@@ -100,6 +149,20 @@ show_status() {
   else
     printf 'Nano prompt: disabled\n'
   fi
+  local qwen_prompt
+  qwen_prompt="$(configured_env VOCOTYPE_QWEN_ASR_PROMPT)"
+  if [[ -n "${qwen_prompt}" ]]; then
+    printf 'Qwen prompt: enabled\n'
+  else
+    printf 'Qwen prompt: disabled\n'
+  fi
+  local qwen_quant
+  qwen_quant="$(configured_env VOCOTYPE_QWEN_ASR_QUANT)"
+  if [[ -n "${qwen_quant}" ]]; then
+    printf 'Qwen quant: %s\n' "${qwen_quant}"
+  else
+    printf 'Qwen quant: int8 (default)\n'
+  fi
   systemctl --user --no-pager --property=ActiveState,MainPID,MemoryCurrent show "${SERVICE}"
 
   if pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null; then
@@ -107,6 +170,13 @@ show_status() {
     pgrep -af '[l]lama-funasr-cli .*--stdio'
   else
     printf 'Nano process: not running\n'
+  fi
+
+  if pgrep -af '[q]wen_asr .*--stdio' >/dev/null; then
+    printf 'Qwen process: running\n'
+    pgrep -af '[q]wen_asr .*--stdio'
+  else
+    printf 'Qwen process: not running\n'
   fi
 }
 
@@ -138,15 +208,24 @@ case "${cmd}" in
     show_status
     ;;
   toggle)
-    current="$(configured_backend)"
-    if [[ "${current}" == "nano" || "${current}" == "nano_gguf" || "${current}" == "funasr_nano" ]]; then
-      set_backend "current"
-    else
-      set_backend "nano_gguf"
-    fi
+    current="$(canonical_backend "$(configured_backend)")"
+    case "${current}" in
+      nano_gguf)
+        set_backend "qwen_asr"
+        ;;
+      qwen_asr)
+        set_backend "current"
+        ;;
+      *)
+        set_backend "nano_gguf"
+        ;;
+    esac
     ;;
   nano|nano_gguf)
     set_backend "nano_gguf"
+    ;;
+  qwen|qwen_asr|qwen3_asr)
+    set_backend "qwen_asr"
     ;;
   current|onnx)
     set_backend "current"

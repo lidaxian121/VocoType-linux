@@ -23,6 +23,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from app.config import DEFAULT_CONFIG, ensure_logging_dir, load_config
 from app.funasr_server import FunASRServer
 from app.nano_gguf_server import NanoGgufServer
+from app.qwen_asr_server import QwenAsrServer
 from app.logging_config import setup_logging
 from backend.rime_handler import RimeHandler
 
@@ -43,6 +44,9 @@ def create_asr_server():
     if backend in ("nano", "nano_gguf", "funasr_nano"):
         logger.info("ASR 后端: Nano GGUF")
         return NanoGgufServer()
+    if backend in ("qwen", "qwen_asr", "qwen3_asr"):
+        logger.info("ASR 后端: Qwen3-ASR C")
+        return QwenAsrServer()
     raise RuntimeError(f"未知 ASR 后端: {backend}")
 
 
