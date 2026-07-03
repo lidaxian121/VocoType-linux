@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVICE="vocotype-fcitx5-backend.service"
+DROPIN_DIR="${HOME}/.config/systemd/user/${SERVICE}.d"
+DROPIN_FILE="${DROPIN_DIR}/asr-backend.conf"
+DEFAULT_PROMPT="The audio is usually daily Chinese speech from a programmer, often about software engineering, computer science, Linux, editors, terminals, AI models, and programming tools."
+
+usage() {
+  cat <<'EOF'
+Usage: vocotype-asr-switch [toggle|status|nano|current|restart|prompt-on|prompt-off|prompt-status]
+
+Commands:
+  toggle   Switch between Nano GGUF and current ONNX, then restart VoCoType.
+           This is the default when no command is given.
+  status   Show configured backend, service state, and Nano process state.
+  nano     Use Nano GGUF persistent backend, then restart VoCoType.
+  current  Use the original current ONNX backend, then restart VoCoType.
+  restart  Restart VoCoType without changing the backend.
+  prompt-on [text]
+           Enable Nano prompt, then restart VoCoType. Uses a light programming prompt by default.
+  prompt-off
+           Disable Nano prompt, then restart VoCoType.
+  prompt-status
+           Show the configured Nano prompt.
+EOF
+}
+
+configured_backend() {
+  if [[ -f "${DROPIN_FILE}" ]]; then
+    sed -n 's/^Environment=VOCOTYPE_ASR_BACKEND=\(.*\)$/\1/p' "${DROPIN_FILE}" | tail -n1
+    return
+  fi
+
+  # The patched fcitx5 backend defaults to Nano GGUF when no override exists.
+  printf 'nano_gguf\n'
+}
+
+configured_prompt() {
+  if [[ -f "${DROPIN_FILE}" ]]; then
+    sed -n \
+      -e 's/^Environment="VOCOTYPE_NANO_GGUF_PROMPT=\(.*\)"$/\1/p' \
+      -e 's/^Environment=VOCOTYPE_NANO_GGUF_PROMPT=\(.*\)$/\1/p' \
+      "${DROPIN_FILE}" | tail -n1
+  fi
+}
+
+write_config() {
+  local backend="$1"
+  local prompt="${2:-}"
+  local escaped_prompt
+  mkdir -p "${DROPIN_DIR}"
+  {
+    cat <<EOF
+[Service]
+Environment=VOCOTYPE_ASR_BACKEND=${backend}
+EOF
+    if [[ -n "${prompt}" ]]; then
+      escaped_prompt="${prompt//\\/\\\\}"
+      escaped_prompt="${escaped_prompt//\"/\\\"}"
+      printf 'Environment="VOCOTYPE_NANO_GGUF_PROMPT=%s"\n' "${escaped_prompt}"
+    fi
+  } > "${DROPIN_FILE}"
+}
+
+write_backend() {
+  local backend="$1"
+  write_config "${backend}" "$(configured_prompt)"
+}
+
+restart_service() {
+  systemctl --user daemon-reload
+  systemctl --user restart "${SERVICE}"
+}
+
+wait_ready() {
+  local backend="$1"
+  local deadline=$((SECONDS + 30))
+
+  while (( SECONDS < deadline )); do
+    if [[ "$(systemctl --user show -p ActiveState --value "${SERVICE}")" == "active" ]]; then
+      if [[ "${backend}" == "nano_gguf" ]]; then
+        pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null && return 0
+      else
+        pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null || return 0
+      fi
+    fi
+    sleep 0.1
+  done
+}
+
+show_status() {
+  local backend
+  backend="$(configured_backend)"
+  printf 'Configured backend: %s\n' "${backend}"
+  local prompt
+  prompt="$(configured_prompt)"
+  if [[ -n "${prompt}" ]]; then
+    printf 'Nano prompt: enabled\n'
+  else
+    printf 'Nano prompt: disabled\n'
+  fi
+  systemctl --user --no-pager --property=ActiveState,MainPID,MemoryCurrent show "${SERVICE}"
+
+  if pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null; then
+    printf 'Nano process: running\n'
+    pgrep -af '[l]lama-funasr-cli .*--stdio'
+  else
+    printf 'Nano process: not running\n'
+  fi
+}
+
+set_backend() {
+  local backend="$1"
+  write_backend "${backend}"
+  restart_service
+  wait_ready "${backend}" || true
+  printf 'Switched VoCoType ASR backend to: %s\n' "${backend}"
+  show_status
+}
+
+set_prompt() {
+  local prompt="$1"
+  write_config "$(configured_backend)" "${prompt}"
+  restart_service
+  wait_ready "$(configured_backend)" || true
+  if [[ -n "${prompt}" ]]; then
+    printf 'Enabled Nano prompt: %s\n' "${prompt}"
+  else
+    printf 'Disabled Nano prompt\n'
+  fi
+  show_status
+}
+
+cmd="${1:-toggle}"
+case "${cmd}" in
+  status)
+    show_status
+    ;;
+  toggle)
+    current="$(configured_backend)"
+    if [[ "${current}" == "nano" || "${current}" == "nano_gguf" || "${current}" == "funasr_nano" ]]; then
+      set_backend "current"
+    else
+      set_backend "nano_gguf"
+    fi
+    ;;
+  nano|nano_gguf)
+    set_backend "nano_gguf"
+    ;;
+  current|onnx)
+    set_backend "current"
+    ;;
+  restart)
+    restart_service
+    wait_ready "$(configured_backend)" || true
+    show_status
+    ;;
+  prompt-on)
+    shift || true
+    if [[ $# -gt 0 ]]; then
+      set_prompt "$*"
+    else
+      set_prompt "${DEFAULT_PROMPT}"
+    fi
+    ;;
+  prompt-off)
+    set_prompt ""
+    ;;
+  prompt-status)
+    prompt="$(configured_prompt)"
+    if [[ -n "${prompt}" ]]; then
+      printf '%s\n' "${prompt}"
+    else
+      printf 'Nano prompt is disabled\n'
+    fi
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

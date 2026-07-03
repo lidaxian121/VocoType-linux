@@ -22,6 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import DEFAULT_CONFIG, ensure_logging_dir, load_config
 from app.funasr_server import FunASRServer
+from app.nano_gguf_server import NanoGgufServer
 from app.logging_config import setup_logging
 from backend.rime_handler import RimeHandler
 
@@ -31,6 +32,18 @@ SOCKET_PATH = "/tmp/vocotype-fcitx5.sock"
 MAX_REQUEST_BYTES = 1024 * 1024
 REQUEST_TIMEOUT_S = 2.0
 DEFAULT_CONFIG_PATH = "~/.config/vocotype/fcitx5-backend.json"
+
+
+def create_asr_server():
+    """Create the configured ASR backend."""
+    backend = os.environ.get("VOCOTYPE_ASR_BACKEND", "nano_gguf").lower()
+    if backend in ("current", "onnx", "funasr"):
+        logger.info("ASR 后端: current ONNX")
+        return FunASRServer()
+    if backend in ("nano", "nano_gguf", "funasr_nano"):
+        logger.info("ASR 后端: Nano GGUF")
+        return NanoGgufServer()
+    raise RuntimeError(f"未知 ASR 后端: {backend}")
 
 
 def load_backend_config() -> tuple[dict, str]:
@@ -67,13 +80,13 @@ class Fcitx5Backend:
 
     def __init__(self):
         # 语音识别服务
-        logger.info("正在初始化 FunASR 服务器...")
-        self.asr_server = FunASRServer()
+        logger.info("正在初始化 ASR 服务器...")
+        self.asr_server = create_asr_server()
         asr_result = self.asr_server.initialize()
         if not asr_result['success']:
-            logger.error("FunASR 初始化失败: %s", asr_result.get('error'))
+            logger.error("ASR 初始化失败: %s", asr_result.get('error'))
             sys.exit(1)
-        logger.info("FunASR 服务器初始化成功")
+        logger.info("ASR 服务器初始化成功")
 
         # Rime 处理器
         self.rime_handler = RimeHandler()
