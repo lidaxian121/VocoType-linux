@@ -8,7 +8,7 @@ DEFAULT_PROMPT="The audio is usually daily Chinese speech from a programmer, oft
 
 usage() {
   cat <<'EOF'
-Usage: vocotype-asr-switch [toggle|status|nano|qwen|current|restart|prompt-on|prompt-off|prompt-status]
+Usage: vocotype-asr-switch [toggle|status|nano|qwen|current|compare|restart|prompt-on|prompt-off|prompt-status]
 
 Commands:
   toggle   Cycle Nano GGUF -> Qwen3-ASR C -> current ONNX -> Nano GGUF,
@@ -17,6 +17,7 @@ Commands:
   nano     Use Nano GGUF persistent backend, then restart VoCoType.
   qwen     Use Qwen3-ASR C persistent backend, then restart VoCoType.
   current  Use the original current ONNX backend, then restart VoCoType.
+  compare  Use current, Nano, and Qwen together. This is for ASR comparison only.
   restart  Restart VoCoType without changing the backend.
   prompt-on [text]
            Enable Nano prompt, then restart VoCoType. Uses a light programming prompt by default.
@@ -58,6 +59,9 @@ canonical_backend() {
       ;;
     current|onnx|funasr)
       printf 'current\n'
+      ;;
+    compare|compare_asr|all)
+      printf 'compare\n'
       ;;
     *)
       printf '%s\n' "$1"
@@ -132,6 +136,12 @@ wait_ready() {
             return 0
           fi
           ;;
+        compare)
+          if pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null \
+             && pgrep -af '[q]wen_asr .*--stdio' >/dev/null; then
+            return 0
+          fi
+          ;;
       esac
     fi
     sleep 0.1
@@ -177,6 +187,10 @@ show_status() {
     pgrep -af '[q]wen_asr .*--stdio'
   else
     printf 'Qwen process: not running\n'
+  fi
+
+  if [[ "$(canonical_backend "${backend}")" == "compare" ]]; then
+    printf 'Compare mode: current + nano + qwen\n'
   fi
 }
 
@@ -226,6 +240,9 @@ case "${cmd}" in
     ;;
   qwen|qwen_asr|qwen3_asr)
     set_backend "qwen_asr"
+    ;;
+  compare|compare_asr|all)
+    set_backend "compare"
     ;;
   current|onnx)
     set_backend "current"

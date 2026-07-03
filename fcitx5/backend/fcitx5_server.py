@@ -21,6 +21,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import DEFAULT_CONFIG, ensure_logging_dir, load_config
+from app.compare_asr_server import CompareAsrServer
 from app.funasr_server import FunASRServer
 from app.nano_gguf_server import NanoGgufServer
 from app.qwen_asr_server import QwenAsrServer
@@ -47,6 +48,9 @@ def create_asr_server():
     if backend in ("qwen", "qwen_asr", "qwen3_asr"):
         logger.info("ASR 后端: Qwen3-ASR C")
         return QwenAsrServer()
+    if backend in ("compare", "compare_asr", "all"):
+        logger.info("ASR 后端: compare current + Nano + Qwen")
+        return CompareAsrServer()
     raise RuntimeError(f"未知 ASR 后端: {backend}")
 
 
