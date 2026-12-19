@@ -5,6 +5,18 @@ All notable changes to VoCoType Linux IBus will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-20
+
+### Added
+
+- **新增 DeepSeek 在线 ASR 后端（带本地 ONNX 自动回退与空闲卸载）**
+  - 新增 `app/deepseek_asr_server.py`，接入 DeepSeek 官方语音识别接口 `POST https://api.deepseek.com/v1/tools/asr`，复用 HTTP keep-alive 连接并在空闲连接断开时自动重试一次。
+  - **API Key 管理**：优先读取环境变量 `DEEPSEEK_API_KEY` / `VOCOTYPE_DEEPSEEK_API_KEY`，未设置时自动从私密文件 `~/.config/vocotype/deepseek.env`（`chmod 600`，不纳入 git）加载。
+  - **自动回退本地 ONNX**：当断网、连接超时（默认 `3s`）、读取超时（默认 `12s`）、HTTP 异常或音频超过接口限制（120s / 8MiB）时，自动按需懒加载本地 `FunASRServer` ONNX 模型兜底转写；网络恢复后下一句自动切回 DeepSeek。
+  - **空闲自动卸载**：默认在回退模型空闲 `300s` 未再使用后自动卸载并触发 `gc.collect()` + `malloc_trim(0)` 释放内存（可通过 `VOCOTYPE_DEEPSEEK_FALLBACK_IDLE_UNLOAD_SEC` 调整，设 `0` 关闭）。
+  - **后端切换集成**：更新 `fcitx5/backend/fcitx5_server.py` 与 `scripts/vocotype-asr-switch`，支持 `vocotype-asr-switch deepseek` / `current` / `status` 一键切换与状态查看。
+  - **单元测试**：新增 `test/test_deepseek_asr_server.py`，覆盖在线识别、超时/断网/HTTP 500 回退、空闲自动卸载与二次重载等场景。
+
 ## [2.1.2] - 2026-01-21
 
 ### Fixed

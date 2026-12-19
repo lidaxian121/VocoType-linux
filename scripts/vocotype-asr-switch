@@ -8,12 +8,14 @@ DEFAULT_PROMPT="The audio is usually daily Chinese speech from a programmer, oft
 
 usage() {
   cat <<'EOF'
-Usage: vocotype-asr-switch [toggle|status|nano|qwen|qwen-stream|current|compare|restart|prompt-on|prompt-off|prompt-status]
+Usage: vocotype-asr-switch [toggle|status|deepseek|nano|qwen|qwen-stream|current|compare|restart|prompt-on|prompt-off|prompt-status]
 
 Commands:
   toggle   Cycle Nano GGUF -> Qwen3-ASR C -> current ONNX -> Nano GGUF,
            then restart VoCoType. This is the default when no command is given.
   status   Show configured backend, service state, and persistent ASR process state.
+  deepseek Use DeepSeek online ASR (auto-fallback to local ONNX on offline/timeout),
+           then restart VoCoType.
   nano     Use Nano GGUF persistent backend, then restart VoCoType.
   qwen     Use Qwen3-ASR C persistent backend, then restart VoCoType.
   qwen-stream
@@ -65,6 +67,9 @@ canonical_backend() {
     current|onnx|funasr)
       printf 'current\n'
       ;;
+    deepseek|deepseek_asr|deepseek_online)
+      printf 'deepseek\n'
+      ;;
     compare|compare_asr|all)
       printf 'compare\n'
       ;;
@@ -95,9 +100,23 @@ write_config() {
   local qwen_prompt
   local qwen_quant
   local qwen_skip_silence
+  local ds_url
+  local ds_env_file
+  local ds_fallback
+  local ds_preload
+  local ds_idle_unload
+  local ds_connect_timeout
+  local ds_read_timeout
   qwen_prompt="$(configured_env VOCOTYPE_QWEN_ASR_PROMPT)"
   qwen_quant="$(configured_env VOCOTYPE_QWEN_ASR_QUANT)"
   qwen_skip_silence="$(configured_env VOCOTYPE_QWEN_ASR_SKIP_SILENCE)"
+  ds_url="$(configured_env VOCOTYPE_DEEPSEEK_ASR_URL)"
+  ds_env_file="$(configured_env VOCOTYPE_DEEPSEEK_ENV_FILE)"
+  ds_fallback="$(configured_env VOCOTYPE_DEEPSEEK_FALLBACK)"
+  ds_preload="$(configured_env VOCOTYPE_DEEPSEEK_FALLBACK_PRELOAD)"
+  ds_idle_unload="$(configured_env VOCOTYPE_DEEPSEEK_FALLBACK_IDLE_UNLOAD_SEC)"
+  ds_connect_timeout="$(configured_env VOCOTYPE_DEEPSEEK_CONNECT_TIMEOUT)"
+  ds_read_timeout="$(configured_env VOCOTYPE_DEEPSEEK_READ_TIMEOUT)"
   mkdir -p "${DROPIN_DIR}"
   {
     cat <<EOF
@@ -108,6 +127,13 @@ EOF
     write_env_line VOCOTYPE_QWEN_ASR_PROMPT "${qwen_prompt}"
     write_env_line VOCOTYPE_QWEN_ASR_QUANT "${qwen_quant}"
     write_env_line VOCOTYPE_QWEN_ASR_SKIP_SILENCE "${qwen_skip_silence}"
+    write_env_line VOCOTYPE_DEEPSEEK_ASR_URL "${ds_url}"
+    write_env_line VOCOTYPE_DEEPSEEK_ENV_FILE "${ds_env_file}"
+    write_env_line VOCOTYPE_DEEPSEEK_FALLBACK "${ds_fallback}"
+    write_env_line VOCOTYPE_DEEPSEEK_FALLBACK_PRELOAD "${ds_preload}"
+    write_env_line VOCOTYPE_DEEPSEEK_FALLBACK_IDLE_UNLOAD_SEC "${ds_idle_unload}"
+    write_env_line VOCOTYPE_DEEPSEEK_CONNECT_TIMEOUT "${ds_connect_timeout}"
+    write_env_line VOCOTYPE_DEEPSEEK_READ_TIMEOUT "${ds_read_timeout}"
   } > "${DROPIN_FILE}"
 }
 
@@ -138,8 +164,9 @@ wait_ready() {
         qwen_stream)
           pgrep -af '[q]wen_asr .*--stream-stdio' >/dev/null && return 0
           ;;
-        current)
-          if ! pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null \
+        current|deepseek)
+          if [[ -S /tmp/vocotype-fcitx5.sock ]] \
+             && ! pgrep -af '[l]lama-funasr-cli .*--stdio' >/dev/null \
              && ! pgrep -af '[q]wen_asr .*--stdio' >/dev/null \
              && ! pgrep -af '[q]wen_asr .*--stream-stdio' >/dev/null; then
             return 0
@@ -211,6 +238,22 @@ show_status() {
   if [[ "$(canonical_backend "${backend}")" == "qwen_stream" ]]; then
     printf 'Qwen stream mode: qwen_asr stays resident with --stream-stdio\n'
   fi
+  if [[ "$(canonical_backend "${backend}")" == "deepseek" ]]; then
+    local ds_env_file
+    ds_env_file="$(configured_env VOCOTYPE_DEEPSEEK_ENV_FILE)"
+    ds_env_file="${ds_env_file:-${HOME}/.config/vocotype/deepseek.env}"
+    if [[ -f "${ds_env_file}" ]] && grep -Eq '^(export[[:space:]]+)?(VOCOTYPE_)?DEEPSEEK_API_KEY=.+' "${ds_env_file}"; then
+      printf 'DeepSeek API key: configured (%s)\n' "${ds_env_file}"
+    else
+      printf 'DeepSeek API key: missing (%s)\n' "${ds_env_file}"
+    fi
+    local ds_fallback
+    ds_fallback="$(configured_env VOCOTYPE_DEEPSEEK_FALLBACK)"
+    printf 'DeepSeek local ONNX fallback: %s\n' "${ds_fallback:-1 (default)}"
+    local ds_idle_unload
+    ds_idle_unload="$(configured_env VOCOTYPE_DEEPSEEK_FALLBACK_IDLE_UNLOAD_SEC)"
+    printf 'DeepSeek fallback idle unload: %s\n' "${ds_idle_unload:-300s (default)}"
+  fi
 }
 
 set_backend() {
@@ -243,6 +286,9 @@ case "${cmd}" in
   toggle)
     current="$(canonical_backend "$(configured_backend)")"
     case "${current}" in
+      deepseek)
+        set_backend "current"
+        ;;
       nano_gguf)
         set_backend "qwen_asr"
         ;;
@@ -253,6 +299,9 @@ case "${cmd}" in
         set_backend "nano_gguf"
         ;;
     esac
+    ;;
+  deepseek|deepseek_asr|deepseek_online)
+    set_backend "deepseek"
     ;;
   nano|nano_gguf)
     set_backend "nano_gguf"

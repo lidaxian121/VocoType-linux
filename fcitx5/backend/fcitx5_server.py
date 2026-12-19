@@ -22,6 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import DEFAULT_CONFIG, ensure_logging_dir, load_config
 from app.compare_asr_server import CompareAsrServer
+from app.deepseek_asr_server import DeepSeekAsrServer
 from app.funasr_server import FunASRServer
 from app.nano_gguf_server import NanoGgufServer
 from app.qwen_asr_server import QwenAsrServer
@@ -43,6 +44,9 @@ def create_asr_server():
     if backend in ("current", "onnx", "funasr"):
         logger.info("ASR 后端: current ONNX")
         return FunASRServer()
+    if backend in ("deepseek", "deepseek_asr", "deepseek_online"):
+        logger.info("ASR 后端: DeepSeek 在线 ASR (支持本地 ONNX 回退)")
+        return DeepSeekAsrServer()
     if backend in ("nano", "nano_gguf", "funasr_nano"):
         logger.info("ASR 后端: Nano GGUF")
         return NanoGgufServer()
